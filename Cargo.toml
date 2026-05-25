@@ -1,0 +1,13 @@
+[package]
+name = "llm-json-extractor"
+version = "0.1.0"
+edition = "2021"
+description = "Extract JSON from LLM outputs that may contain preamble or postamble text"
+license = "MIT"
+repository = "https://github.com/MukundaKatta/llm-json-extractor-rs"
+keywords = ["llm", "json", "extraction", "parsing", "output"]
+categories = ["text-processing"]
+exclude = ["target/*", ".github/*", "*.log"]
+
+[dependencies]
+serde_json = "1"
