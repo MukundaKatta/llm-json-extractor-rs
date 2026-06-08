@@ -23,8 +23,7 @@ use serde_json::Value;
 fn strip_fences(text: &str) -> &str {
     let trimmed = text.trim();
     // ```json ... ``` or ``` ... ```
-    if trimmed.starts_with("```") {
-        let after_open = &trimmed[3..];
+    if let Some(after_open) = trimmed.strip_prefix("```") {
         // Skip optional language tag on first line.
         let body = if let Some(nl) = after_open.find('\n') {
             &after_open[nl + 1..]
@@ -41,17 +40,23 @@ fn strip_fences(text: &str) -> &str {
 
 // ---- find JSON spans ------------------------------------------------------
 
-/// Find the byte range of the first complete JSON object or array in `text`.
-fn find_first_json_span(text: &str) -> Option<(usize, usize)> {
+/// Find all candidate JSON spans whose brackets balance, in source order.
+///
+/// Unlike [`find_all_json_spans`], this yields *overlapping* candidates: it
+/// considers every `{` / `[` as a potential start. This matters because the
+/// first balanced span is not always valid JSON (e.g. prose wrapped in braces),
+/// and a later candidate may be the real JSON value.
+fn find_candidate_json_spans(text: &str) -> Vec<(usize, usize)> {
     let bytes = text.as_bytes();
+    let mut spans = Vec::new();
     for (start, &b) in bytes.iter().enumerate() {
         if b == b'{' || b == b'[' {
             if let Some(end) = matching_end(text, start) {
-                return Some((start, end));
+                spans.push((start, end));
             }
         }
     }
-    None
+    spans
 }
 
 /// Find all non-overlapping JSON spans in `text`.
@@ -114,22 +119,59 @@ fn matching_end(text: &str, start: usize) -> Option<usize> {
 
 /// Extract the first valid JSON value from `text`.
 ///
-/// Strips markdown fences, then finds and parses the first `{...}` or `[...]` block.
+/// Strips markdown fences, then finds and parses the first `{...}` or `[...]`
+/// block that successfully parses as JSON.
+///
+/// If an early bracket span balances but is *not* valid JSON (for example,
+/// prose that happens to be wrapped in braces), later candidate spans are
+/// tried, so a valid JSON value appearing later in the text is still returned.
+///
+/// Returns [`None`] if no parseable JSON object or array is found.
+///
+/// # Examples
+///
+/// ```
+/// use llm_json_extractor::extract_json;
+///
+/// let v = extract_json(r#"Here you go: {"name": "Alice"}"#).unwrap();
+/// assert_eq!(v["name"], "Alice");
+///
+/// // A non-JSON brace span is skipped in favour of real JSON later on.
+/// let v = extract_json(r#"Note {not json} but: {"a": 1}"#).unwrap();
+/// assert_eq!(v["a"], 1);
+///
+/// assert!(extract_json("no json here").is_none());
+/// ```
 pub fn extract_json(text: &str) -> Option<Value> {
     let stripped = strip_fences(text);
     // Try parsing the whole stripped text first (fast path).
     if let Ok(v) = serde_json::from_str::<Value>(stripped) {
         return Some(v);
     }
-    // Find the first JSON span in the raw text.
-    if let Some((start, end)) = find_first_json_span(stripped) {
-        serde_json::from_str::<Value>(&stripped[start..end]).ok()
-    } else {
-        None
-    }
+    // Return the first candidate span that actually parses as JSON. The first
+    // span whose brackets balance is not necessarily valid JSON, so we keep
+    // looking until one parses (or we run out of candidates).
+    find_candidate_json_spans(stripped)
+        .into_iter()
+        .find_map(|(start, end)| serde_json::from_str::<Value>(&stripped[start..end]).ok())
 }
 
-/// Extract all valid JSON objects and arrays from `text`, in source order.
+/// Extract every valid JSON object and array from `text`, in source order.
+///
+/// Spans are non-overlapping: once a value is consumed, scanning resumes after
+/// its closing bracket. Bracket spans that balance but fail to parse as JSON are
+/// silently skipped. The returned vector is empty when no JSON is found.
+///
+/// # Examples
+///
+/// ```
+/// use llm_json_extractor::extract_all_json;
+///
+/// let all = extract_all_json(r#"First: {"a": 1} then {"b": 2}"#);
+/// assert_eq!(all.len(), 2);
+/// assert_eq!(all[0]["a"], 1);
+/// assert_eq!(all[1]["b"], 2);
+/// ```
 pub fn extract_all_json(text: &str) -> Vec<Value> {
     let stripped = strip_fences(text);
     find_all_json_spans(stripped)
@@ -138,12 +180,33 @@ pub fn extract_all_json(text: &str) -> Vec<Value> {
         .collect()
 }
 
-/// Try to clean and parse `text` as JSON. Strips fences, leading/trailing prose.
+/// Clean `text` and parse it as JSON.
+///
+/// This is an alias for [`extract_json`]: it strips markdown fences and
+/// surrounding prose, then returns the first valid JSON value.
+///
+/// # Examples
+///
+/// ```
+/// use llm_json_extractor::clean_and_parse;
+///
+/// let v = clean_and_parse("```json\n{\"ok\": true}\n```").unwrap();
+/// assert_eq!(v["ok"], true);
+/// ```
 pub fn clean_and_parse(text: &str) -> Option<Value> {
     extract_json(text)
 }
 
-/// True if `text` contains at least one parseable JSON object or array.
+/// Return `true` if `text` contains at least one parseable JSON object or array.
+///
+/// # Examples
+///
+/// ```
+/// use llm_json_extractor::contains_json;
+///
+/// assert!(contains_json(r#"sure: {"a": 1}"#));
+/// assert!(!contains_json("no json here"));
+/// ```
 pub fn contains_json(text: &str) -> bool {
     extract_json(text).is_some()
 }
@@ -261,5 +324,68 @@ mod tests {
         let text = "I'll output this:\n```json\n{\"status\": \"ok\"}\n```\nDone.";
         let v = extract_json(text).unwrap();
         assert_eq!(v["status"], "ok");
+    }
+
+    #[test]
+    fn skips_non_json_brace_span_for_later_valid_json() {
+        // Regression: the first balanced `{...}` span is prose, not JSON. The
+        // real JSON appears later and must still be returned (previously this
+        // returned None because only the first span was tried).
+        let text = r#"Note {this is not json} but here: {"a": 1}"#;
+        let v = extract_json(text).unwrap();
+        assert_eq!(v["a"], 1);
+    }
+
+    #[test]
+    fn unbalanced_leading_brace_then_valid_json() {
+        // A stray opening brace that never closes should not prevent finding
+        // the valid JSON value that follows it.
+        let text = r#"price was {high but later {"b": 2}"#;
+        let v = extract_json(text).unwrap();
+        assert_eq!(v["b"], 2);
+    }
+
+    #[test]
+    fn brace_inside_string_is_not_a_delimiter() {
+        // Braces inside JSON string values must not confuse span detection.
+        let v = extract_json(r#"out: {"tpl": "use {placeholder} here"}"#).unwrap();
+        assert_eq!(v["tpl"], "use {placeholder} here");
+    }
+
+    #[test]
+    fn array_of_objects_extracted() {
+        let v = extract_json(r#"Result: [{"id": 1}, {"id": 2}]"#).unwrap();
+        assert_eq!(v[0]["id"], 1);
+        assert_eq!(v[1]["id"], 2);
+    }
+
+    #[test]
+    fn unicode_preamble_does_not_break_offsets() {
+        // Multibyte characters before the JSON must not cause a panic or a
+        // wrong slice; the JSON should still parse correctly.
+        let text = "Café ☕ résumé → {\"price\": 5}";
+        let v = extract_json(text).unwrap();
+        assert_eq!(v["price"], 5);
+    }
+
+    #[test]
+    fn fence_with_language_tag_and_array() {
+        let v = extract_json("```json\n[1, 2, 3]\n```").unwrap();
+        assert_eq!(v, json!([1, 2, 3]));
+    }
+
+    #[test]
+    fn extract_all_skips_invalid_spans() {
+        let text = r#"{"a": 1} {not json} {"b": 2}"#;
+        let all = extract_all_json(text);
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0]["a"], 1);
+        assert_eq!(all[1]["b"], 2);
+    }
+
+    #[test]
+    fn whole_text_pure_array_fast_path() {
+        let v = extract_json("[true, false, null]").unwrap();
+        assert_eq!(v, json!([true, false, null]));
     }
 }
